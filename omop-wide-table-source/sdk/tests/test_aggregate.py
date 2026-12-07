@@ -9,6 +9,7 @@ from cbr_data_access.aggregate import (
     _fetch_cohort_names,
     _finalize_dataset_frames,
     _long_sql_for,
+    _pivot_one_dataset,
     _resolve_cohort_id,
 )
 
@@ -122,3 +123,32 @@ def test_finalize_infers_after_all_cohorts_are_merged() -> None:
     assert result.schema["numeric_all_cohorts"] == pl.Float64
     assert result.schema["mixed_across_cohorts"] == pl.String
     assert result["Cohort"].to_list() == ["SANSCOG", "TLSA"]
+
+
+def test_pivot_one_dataset_dedupes_and_keeps_string_identity_columns() -> None:
+    long = pl.LazyFrame(
+        {
+            "Cohort": ["SANSCOG", "SANSCOG", "SANSCOG", "SANSCOG", "TLSA", "SANSCOG"],
+            "Barcode": ["A", "A", "A", "B", "A", None],
+            "Visit": ["V1", "V1", "V1", "V1", "V1", "V1"],
+            "Age_at_Visit": [70, 70, 70, 65, 80, 60],
+            "dataset": ["Clinical", "Clinical", "Clinical", "Clinical", "Clinical", "Other"],
+            "field_name": ["bmi", "bmi", "mmse", "bmi", "bmi", "bmi"],
+            "field_value": ["21.5", "21.5", "28", "30", "19", "99"],
+        }
+    )
+    index_cols = ["Cohort", "Barcode", "Visit", "Age_at_Visit"]
+
+    result = _pivot_one_dataset(
+        long, index_cols, dataset_value="Clinical", name="Clinical", report=lambda _: None
+    ).sort("Cohort", "Barcode")
+
+    assert result.columns == [*index_cols, "bmi", "mmse"]
+    assert result.schema["Cohort"] == pl.String
+    assert result.schema["Barcode"] == pl.String
+    assert result.schema["Age_at_Visit"] == pl.Int64
+    assert result.rows() == [
+        ("SANSCOG", "A", "V1", 70, "21.5", "28"),
+        ("SANSCOG", "B", "V1", 65, "30", None),
+        ("TLSA", "A", "V1", 80, "19", None),
+    ]

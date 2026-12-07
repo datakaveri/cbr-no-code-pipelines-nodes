@@ -572,19 +572,38 @@ def _pivot_one_dataset(
     predicate = (
         pl.col("dataset").is_null() if dataset_value is None else pl.col("dataset") == dataset_value
     )
-    # Streaming dedupe straight off the on-disk spool: peak memory is this one
-    # dataset's deduped long rows, never the cohort's whole long table.
-    deduped = _collect_streaming(
+    # Load only this dataset's long rows off the on-disk spool, never the
+    # cohort's whole long table. The repetitive string keys (identity columns
+    # and field_name) become Categorical: each long row then carries u32 codes
+    # instead of strings, and the pivot hashes those codes. Deduplication is
+    # folded into the pivot (aggregate_function="first") rather than run as a
+    # separate high-cardinality group_by — that group_by and the string-keyed
+    # pivot were this function's memory peak (~2x lower without them).
+    cat_cols = [
+        c
+        for c in (*index_cols, "field_name")
+        if lf.collect_schema().get(c) == pl.String
+    ]
+    long_rows = _collect_streaming(
         lf.filter(predicate)
-        .group_by([*index_cols, "field_name"])
-        .agg(pl.col("field_value").first())
+        .select([*index_cols, "field_name", "field_value"])
+        .with_columns([pl.col(c).cast(pl.Categorical) for c in cat_cols])
     )
     report(
-        f"aggregate dedupe done name={name} "
+        f"aggregate load done name={name} "
         f"seconds={time.perf_counter() - start:.1f} "
-        f"shape={deduped.shape} size={_frame_mb(deduped)}"
+        f"shape={long_rows.shape} size={_frame_mb(long_rows)}"
     )
-    wide = deduped.pivot(index=index_cols, on="field_name", values="field_value")
+    wide = long_rows.pivot(
+        index=index_cols,
+        on="field_name",
+        values="field_value",
+        aggregate_function="first",
+    )
+    del long_rows
+    wide = wide.with_columns(
+        [pl.col(c).cast(pl.String) for c in cat_cols if c in index_cols]
+    )
     selected = _select_wide_columns(wide, index_cols)
     report(
         f"aggregate pivot dataset done name={name} "
