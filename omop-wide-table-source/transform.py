@@ -5,16 +5,17 @@ OMOP Wide Table Source - Custom Node Container
 Exports a wide-format ("one row per subject-visit") view of the caller's
 granted OMOP cohort data and uploads it as Parquet for downstream nodes.
 
-The heavy lifting is the vendored SDK's aggregate(): it pulls the long-format
-rows one cohort at a time, spools them to temporary Parquet parts, then dedupes
-and pivots each local_concept.dataset off that spool with polars' streaming
-engine. Peak memory is one dataset's wide frame, not the whole pull -- which is
-what keeps a large cohort from OOMing in a pod with a ~2Gi limit.
+The heavy lifting is the vendored SDK's aggregate_to_parquet(): its
+aggregate() pulls the long-format rows one cohort at a time, spools them to
+temporary Parquet parts, then dedupes and pivots each local_concept.dataset off
+that spool with polars' streaming engine. Peak memory is one dataset's wide
+frame, not the whole pull -- which is what keeps a large cohort from OOMing in
+a pod with a ~2Gi limit.
 
-aggregate() returns one wide frame per dataset, but a node declares its outputs
-statically. Rather than make the user pick one dataset per node, this stacks
-every granted dataset into a single result.parquet and adds a `dataset` column
-naming each row's source:
+aggregate() yields one wide frame per dataset, but a node declares its outputs
+statically. Rather than make the user pick one dataset per node, every granted
+dataset is stacked into a single result.parquet with a `dataset` column naming
+each row's source:
 
     dataset | Barcode | Visit | aft_score | mmse_total
     AFT     |  B001   |  V1   |    1.0    |    null
@@ -23,7 +24,9 @@ naming each row's source:
 Datasets don't share field columns, so the sheet is sparse by construction: a
 row is null in the columns owned by the other datasets. That is the trade for
 one file and no config -- downstream narrows it with a plain
-`WHERE dataset = 'AFT'`.
+`WHERE dataset = 'AFT'`. The SDK writes each dataset to a part file and streams
+the parts into the output, so those null cells are never held in memory
+(stacking in memory with pl.concat needed ~3x aggregate's peak).
 
 Authentication reuses the caller's own identity instead of storing credentials
 in the node config: Argo injects API_KEY into every node pod, this node writes
@@ -49,11 +52,11 @@ import polars as pl
 import requests
 from boto3.s3.transfer import TransferConfig
 from cbr_data_access import DataAccessClient
-from cbr_data_access.aggregate import aggregate
+from cbr_data_access.aggregate import aggregate_to_parquet
 from cbr_data_access.exceptions import AuthenticationError, DataAccessError
 
 # Bump this on every code change so a run's logs prove which build is live.
-NODE_VERSION = "2026-07-23.1-cohorts-from-registry"
+NODE_VERSION = "2026-12-08.1-stacked-parquet-sdk"
 
 # The "All granted cohorts" row in the node.json select. A select option can't
 # carry an empty value, so "every cohort" travels as this sentinel rather than
@@ -92,11 +95,11 @@ def parse_cohort(raw):
 
     The select sends ALL_COHORTS when the user picks "All granted cohorts"; a
     node saved before that option existed sends nothing. Both mean the same to
-    aggregate(), which reads None as its every-cohort default.
+    the SDK, which reads None as its every-cohort default.
     """
     if raw is None or not str(raw).strip() or str(raw).strip() == ALL_COHORTS:
         return None
-    # aggregate() accepts an id or a name and resolves names against the live
+    # The SDK accepts an id or a name and resolves names against the live
     # cohort_mappings registry before any heavy pull, raising ValueError with
     # the active set — no local validation to do here.
     return str(raw).strip()
@@ -124,55 +127,11 @@ def build_authenticated_client(**sdk_kwargs):
 
 DATASET_COLUMN = "dataset"
 
-# Identity columns aggregate() keys every wide frame by, in output order; a
-# single-cohort export drops the constant Cohort column. Mirrors the SDK's
-# private _INDEX_COLS — defined here so the vendored sdk/ stays an exact,
-# unpatched copy of the reference SDK.
-IDENTITY_COLUMNS = [
-    "Barcode",
-    "Subject_ID",
-    "Gender",
-    "Age_at_Visit",
-    "Visit",
-    "Assessment_Date",
-]
 
-
-def index_columns(cohort):
-    return list(IDENTITY_COLUMNS) if cohort is not None else ["Cohort", *IDENTITY_COLUMNS]
-
-
-def stack_datasets(frames, index_cols):
-    """Stack every dataset's wide frame into one sheet, tagged by dataset.
-
-    Each frame carries the same identity columns but its own field columns, so
-    the stack is a diagonal concat: the result holds the union of all field
-    columns, and a row is null in the columns belonging to the other datasets.
-    The dataset column is what makes that readable -- it names the frame each
-    row came from, so downstream can filter (WHERE dataset = 'AFT') rather than
-    guess from which columns happen to be populated.
-
-    Two datasets sharing a field_name land in one column here rather than
-    colliding: same field, different rows, told apart by the dataset column.
-    "diagonal_relaxed" is what allows that when they disagree on dtype -- it
-    widens to a common supertype instead of raising.
-    """
-    tagged = [
-        frame.with_columns(pl.lit(name).alias(DATASET_COLUMN))
-        for name, frame in sorted(frames.items())
-    ]
-    stacked = pl.concat(tagged, how="diagonal_relaxed")
-    return order_columns(stacked, index_cols)
-
-
-def order_columns(frame, index_cols):
-    """dataset first, then identity columns in aggregate's order, then fields."""
-    lead = [DATASET_COLUMN] + [c for c in index_cols if c in frame.columns]
-    ordered = frame.select(lead + sorted(c for c in frame.columns if c not in lead))
-    # aggregate sorts each frame's rows on its own; re-sort across the stack so
-    # a dataset's rows stay contiguous and the file is byte-stable run to run.
-    sort_by = [c for c in (DATASET_COLUMN, "Cohort", "Barcode", "Visit") if c in ordered.columns]
-    return ordered.sort(sort_by) if sort_by else ordered
+def stacked_dataset_names(path):
+    """Distinct dataset tags in the written file; reads only that one column."""
+    names = pl.scan_parquet(path).select(pl.col(DATASET_COLUMN).unique()).collect()
+    return sorted(names[DATASET_COLUMN].to_list())
 
 
 def main():
@@ -233,31 +192,29 @@ def main():
             with tempfile.TemporaryDirectory() as tmp:
                 local_path = os.path.join(tmp, f"{out_files[0]['name']}.parquet")
 
-                # Phase 1: pull + pivot. aggregate() streams each cohort through
-                # an on-disk spool, so this stays memory-bounded; progress=log
-                # surfaces its phase timing, which is the only output during a
-                # pull that can run for minutes.
+                # Phase 1: pull + pivot + stack + encode. aggregate_to_parquet
+                # streams each cohort through an on-disk spool, then streams
+                # every dataset's part into one file, so this stays
+                # memory-bounded; progress=log surfaces its phase timing, which
+                # is the only output during a pull that can run for minutes.
+                # Column order (dataset, identity columns, fields A-Z) and row
+                # order (dataset, Cohort, Barcode, Visit) are the SDK's.
                 t0 = time.monotonic()
                 # source_field picks the wide-column labels; the SDK default is
                 # the raw source_field_name, this export wants descriptions.
-                frames = aggregate(
+                result = aggregate_to_parquet(
                     client,
+                    local_path,
                     cohort,
                     source_field="source_field_description",
+                    dataset_column=DATASET_COLUMN,
+                    compression=compression or "uncompressed",
                     progress=log,
                 )
-                log(f"Aggregate complete in {time.monotonic() - t0:.1f}s; "
-                    f"datasets: {sorted(frames)}")
-
-                frame = stack_datasets(frames, index_columns(cohort))
-                log(f"Stacked {len(frames)} dataset(s) into one sheet: "
-                    f"{frame.height:,} rows x {frame.width:,} cols")
-
-                t_enc = time.monotonic()
-                frame.write_parquet(local_path, compression=compression or "uncompressed")
+                datasets = stacked_dataset_names(local_path)
                 size_mb = os.path.getsize(local_path) / 1e6
-                log(f"Parquet written: {frame.height:,} rows x {frame.width:,} cols, "
-                    f"{size_mb:.1f} MB on disk in {time.monotonic() - t_enc:.1f}s "
+                log(f"Parquet written: {len(datasets)} dataset(s) {datasets} stacked into "
+                    f"{result.rows:,} rows x {result.columns:,} cols, {size_mb:.1f} MB on disk "
                     f"(pull+pivot+encode total {time.monotonic() - t0:.1f}s); uploading next")
 
                 # Phase 2: upload the seekable file.
@@ -311,10 +268,10 @@ def main():
             "success": True,
             "version": NODE_VERSION,
             "nodeName": node["name"],
-            "datasets": sorted(frames),
+            "datasets": datasets,
             "cohort": cohort,
-            "rows": frame.height,
-            "columns": frame.width,
+            "rows": result.rows,
+            "columns": result.columns,
             "outputs": [
                 {"name": f["name"], "path": f["path"]}
                 for f in out_files
