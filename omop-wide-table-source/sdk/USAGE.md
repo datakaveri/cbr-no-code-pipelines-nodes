@@ -26,6 +26,7 @@ your first call.
 1. [Install & connect](#1-install--connect)
 2. [Run a query → DataFrame](#2-run-a-query--dataframe)
    - [Arrow-native ADBC](#arrow-native-adbc)
+   - [One Parquet file for all datasets](#one-parquet-file-for-all-datasets)
 3. [Discover your access requests](#3-discover-your-access-requests)
 4. [Row counts](#4-row-counts)
 5. [Raw SQLAlchemy connection](#5-raw-sqlalchemy-connection)
@@ -169,6 +170,30 @@ The initial proxy support accepts non-parameterized ADBC reads. Queries with
 bind parameters must use the default SQLAlchemy driver for now. The SDK safely
 percent-encodes the short-lived bearer token into the libpq connection URI and
 does not log that URI.
+
+### One Parquet file for all datasets
+
+`aggregate()` returns one frame per dataset. To save them as one file, with a
+`dataset` column saying which dataset each row came from, use
+`aggregate_to_parquet()`:
+
+```python
+with DataAccessClient(driver="adbc", dataframe="polars") as client:
+    out = client.aggregate_to_parquet("result.parquet", progress=True)
+    print(out.rows, out.columns)
+```
+
+Columns are `dataset`, the identity columns, then every field alphabetically.
+A row has values only for its own dataset's fields. Rows are ordered by
+dataset, `Cohort`, `Barcode`, `Visit` (pass `sort=False` to skip that).
+
+Do not build this file with `pl.concat(frames, how="diagonal")` and
+`write_parquet()`. That materializes every empty cell of the stacked table,
+which on the CBR export takes about 10 GiB instead of 3 GiB. Here each dataset
+is written to a temporary part file next to `path` and the parts are streamed
+into the output, so the peak stays close to that of `aggregate()`. The part files
+need about as much disk as the output. If you already have the frames,
+`write_stacked_parquet(frames, path)` does the same without changing `frames`.
 
 ### Streaming large results in batches
 
@@ -375,6 +400,7 @@ client = DataAccessClient(
 | `list_requests()` | `RequestList` | List your access requests and their queryable relations. |
 | `row_counts(*, request_id=None, tables=None)` | `dict[str, int]` | `{table: COUNT(*)}` for all granted tables or a subset. |
 | `aggregate(cohort=None, *, gender_male=8507, gender_female=8532, source_field="source_field_name", max_workers=1, progress=False)` | `dict[str, polars.DataFrame]` | Wide-format OMOP aggregate, one frame per dataset. `source_field` selects whether field names or descriptions are preferred as headers, with the other as fallback. Honors the client's SQLAlchemy/ADBC driver and always returns polars. |
+| `aggregate_to_parquet(path, cohort=None, *, ..., dataset_column="dataset", sort=True, compression="zstd", progress=False)` | `StackedParquet` (path, rows, columns, datasets) | `aggregate()`, then every dataset stacked into one Parquet file, streamed to disk without building the stacked table in memory. Peak memory close to that of `aggregate()`. |
 | `connect()` | context mgr → `Connection` | Live SQLAlchemy connection (`with`-only); for raw access. |
 | `connect_adbc()` | context mgr → ADBC `Connection` | Native ADBC DBAPI connection (`with`-only). |
 | `query_arrow(sql)` | `pyarrow.Table` | Run a non-parameterized read through ADBC and return Arrow directly. |

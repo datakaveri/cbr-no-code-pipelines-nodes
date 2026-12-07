@@ -9,6 +9,7 @@ Public API:
 from importlib.metadata import PackageNotFoundError, version
 
 from .access_requests import AccessRequest, RequestConcept, RequestList, RequestTable
+from .aggregate import StackedParquet, write_stacked_parquet
 from .client import DataAccessClient, decode_token
 from .exceptions import (
     AuthenticationError,
@@ -41,5 +42,7 @@ __all__ = [
     "RequestConcept",
     "RequestList",
     "RequestTable",
+    "StackedParquet",
+    "write_stacked_parquet",
     "__version__",
 ]

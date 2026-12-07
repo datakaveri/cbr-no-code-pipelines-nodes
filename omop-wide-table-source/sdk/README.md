@@ -178,6 +178,12 @@ to be set if you target a different deployment.
   SQLAlchemy/psycopg2 path.
   Always returns **polars** DataFrames, regardless of the `dataframe` setting
   (use `.to_pandas()` on a frame if you need pandas).
+- **`client.aggregate_to_parquet(path, cohort=None, *, ..., dataset_column="dataset", sort=True, compression="zstd", progress=False) -> StackedParquet`**
+  — runs `aggregate()` and writes every dataset, stacked, to one Parquet
+  file with a `dataset` column. The stacked table is streamed to disk, never
+  built in memory, so the peak stays close to that of `aggregate()` (3 GiB on
+  the CBR export, against 10 GiB for `pl.concat` + `write_parquet`). For frames
+  you already have, use `write_stacked_parquet(frames, path)`.
 - **`decode_token(token) -> dict`** — decode a JWT's claims without verifying
   its signature.
 

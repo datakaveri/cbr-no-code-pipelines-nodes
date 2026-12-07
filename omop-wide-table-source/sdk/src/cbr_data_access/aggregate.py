@@ -41,7 +41,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 
 import polars as pl
 from sqlalchemy import text
@@ -259,6 +259,9 @@ def _long_sql_for(
 
 
 ProgressReporter = Callable[[str], None]
+
+# Parquet codecs accepted by polars' writers.
+ParquetCompression = Literal["lz4", "uncompressed", "snappy", "gzip", "brotli", "zstd"]
 
 
 def _noop_progress(message: str) -> None:
@@ -888,3 +891,167 @@ def aggregate(
     if not datasets:
         raise RuntimeError("No data returned for the granted cohort(s).")
     return datasets
+
+
+# --------------------------------------------------------------------------- #
+# One-file export: every dataset stacked into a single Parquet file
+# --------------------------------------------------------------------------- #
+
+# Column that tags each stacked row with its dataset (``local_concept.dataset``).
+DATASET_COLUMN = "dataset"
+
+# Within one dataset, rows are ordered by these keys (those present).
+_STACK_SORT_COLS = ("Cohort", "Barcode", "Visit")
+
+
+class StackedParquet(NamedTuple):
+    """What :func:`write_stacked_parquet` wrote."""
+
+    path: str
+    rows: int
+    columns: int
+    datasets: int
+
+
+def _stacked_column_order(columns: list[str], dataset_column: str) -> list[str]:
+    """Dataset tag, then the identity columns, then every field alphabetically."""
+    lead = [dataset_column] + [c for c in ("Cohort", *_INDEX_COLS) if c in columns]
+    return lead + sorted(c for c in columns if c not in lead)
+
+
+def _write_stacked(
+    datasets: dict[str, pl.DataFrame],
+    path: str | os.PathLike[str],
+    *,
+    dataset_column: str,
+    sort: bool,
+    compression: ParquetCompression,
+    consume: bool,
+    report: ProgressReporter,
+) -> StackedParquet:
+    if not datasets:
+        raise ValueError("No datasets to write.")
+    out = os.fspath(path)
+    names = sorted(datasets)
+    # Part files sit next to the output, so they use the disk chosen for it.
+    parts_dir = tempfile.mkdtemp(prefix=".cbr_stack_", dir=os.path.dirname(os.path.abspath(out)))
+    try:
+        start = time.perf_counter()
+        parts: list[str] = []
+        rows = 0
+        for i, name in enumerate(names):
+            frame = datasets.pop(name) if consume else datasets[name]
+            if dataset_column in frame.columns:
+                raise ValueError(f"Dataset {name!r} already has a {dataset_column!r} column.")
+            frame = frame.with_columns(pl.lit(name, dtype=pl.String).alias(dataset_column))
+            keys = [c for c in _STACK_SORT_COLS if c in frame.columns]
+            if sort and keys:
+                frame = frame.sort(keys, maintain_order=True)
+            part = os.path.join(parts_dir, f"part_{i:05d}.parquet")
+            frame.write_parquet(part, compression="zstd")
+            parts.append(part)
+            rows += frame.height
+            del frame
+        report(
+            f"aggregate parquet parts done datasets={len(parts)} rows={rows} "
+            f"seconds={time.perf_counter() - start:.1f}"
+        )
+        # Stream the parts into one file. Polars never builds the stacked
+        # table in memory, so the sheet's empty cells (most of it: each row
+        # has only its own dataset's fields) are never materialized.
+        stacked = pl.concat([pl.scan_parquet(p) for p in parts], how="diagonal_relaxed")
+        columns = _stacked_column_order(stacked.collect_schema().names(), dataset_column)
+        stacked.select(columns).sink_parquet(out, compression=compression)
+        report(
+            f"aggregate parquet write done path={out} rows={rows} columns={len(columns)} "
+            f"seconds={time.perf_counter() - start:.1f}"
+        )
+        return StackedParquet(path=out, rows=rows, columns=len(columns), datasets=len(names))
+    finally:
+        shutil.rmtree(parts_dir, ignore_errors=True)
+
+
+def write_stacked_parquet(
+    datasets: dict[str, pl.DataFrame],
+    path: str | os.PathLike[str],
+    *,
+    dataset_column: str = DATASET_COLUMN,
+    sort: bool = True,
+    compression: ParquetCompression = "zstd",
+    progress: bool | ProgressReporter = False,
+) -> StackedParquet:
+    """Write ``{dataset_name: frame}`` (as from :func:`aggregate`) to ONE Parquet file.
+
+    The datasets are stacked: every row keeps its own fields and gets a
+    ``dataset_column`` naming its dataset; fields of other datasets are null.
+    Columns are the dataset tag, the identity columns, then all fields
+    alphabetically. With ``sort`` (default) rows are ordered by dataset, then
+    ``Cohort``, ``Barcode``, ``Visit``.
+
+    Memory stays near the size of ``datasets`` itself. Building the same file
+    with ``pl.concat(..., how="diagonal")`` and ``write_parquet`` materializes
+    every null cell of the stacked sheet (rows of all datasets x fields of all
+    datasets), which on the CBR export needs about 3x the memory. Here each
+    dataset is written to a temporary part file (next to ``path``), and the
+    parts are streamed into the output.
+
+    ``datasets`` is not modified. :func:`aggregate_to_parquet` also frees each
+    frame as soon as it is written, for a lower peak.
+
+    Raises:
+        ValueError: If ``datasets`` is empty, or a frame already has
+            ``dataset_column``.
+    """
+    return _write_stacked(
+        datasets,
+        path,
+        dataset_column=dataset_column,
+        sort=sort,
+        compression=compression,
+        consume=False,
+        report=_progress_reporter(progress),
+    )
+
+
+def aggregate_to_parquet(
+    client: object,
+    path: str | os.PathLike[str],
+    cohort: int | str | None = None,
+    *,
+    gender_male: int = GENDER_CONCEPT_ID_MALE,
+    gender_female: int = GENDER_CONCEPT_ID_FEMALE,
+    source_field: SourceField = "source_field_name",
+    max_workers: int = 1,
+    dataset_column: str = DATASET_COLUMN,
+    sort: bool = True,
+    compression: ParquetCompression = "zstd",
+    progress: bool | ProgressReporter = False,
+) -> StackedParquet:
+    """Run :func:`aggregate` and write every dataset, stacked, to ONE Parquet file.
+
+    Same arguments as :func:`aggregate`, plus those of
+    :func:`write_stacked_parquet`. The dataset frames never leave this call,
+    so each is freed as soon as its part is written, and the peak stays
+    close to that of :func:`aggregate`. The streaming write's buffers grow
+    with Polars' thread count; on small exports with many threads they can
+    add up to ~1.3 GiB over the pivot peak.
+    """
+    report = _progress_reporter(progress)
+    datasets = aggregate(
+        client,
+        cohort,
+        gender_male=gender_male,
+        gender_female=gender_female,
+        source_field=source_field,
+        max_workers=max_workers,
+        progress=report,
+    )
+    return _write_stacked(
+        datasets,
+        path,
+        dataset_column=dataset_column,
+        sort=sort,
+        compression=compression,
+        consume=True,
+        report=report,
+    )

@@ -51,6 +51,8 @@ from .platform_auth import read_platform_token
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from .aggregate import StackedParquet
+
 logger = logging.getLogger(__name__)
 
 _EXP_SKEW_SECONDS = 30  # treat the token as expired this many seconds early
@@ -552,6 +554,51 @@ class DataAccessClient:
             gender_female=gender_female,
             source_field=source_field,
             max_workers=max_workers,
+            progress=progress,
+        )
+
+    def aggregate_to_parquet(
+        self,
+        path: str | os.PathLike[str],
+        cohort: int | str | None = None,
+        *,
+        gender_male: int = 8507,
+        gender_female: int = 8532,
+        source_field: Literal["source_field_name", "source_field_description"] = (
+            "source_field_name"
+        ),
+        max_workers: int = 1,
+        dataset_column: str = "dataset",
+        sort: bool = True,
+        compression: Literal["lz4", "uncompressed", "snappy", "gzip", "brotli", "zstd"] = "zstd",
+        progress: bool | Callable[[str], None] = False,
+    ) -> StackedParquet:
+        """Run :meth:`aggregate` and write all datasets, stacked, to ONE Parquet file.
+
+        Each row keeps its own dataset's fields and gets a ``dataset_column``
+        naming its dataset; other datasets' fields are null. Columns are the
+        dataset tag, the identity columns, then all fields alphabetically; with
+        ``sort``, rows are ordered by dataset, ``Cohort``, ``Barcode``, ``Visit``.
+
+        The stacked table is streamed to disk and never built in memory, so the
+        peak stays close to that of :meth:`aggregate`. Stacking the frames with
+        ``pl.concat`` instead needs about 3x more on the CBR export. Returns
+        the path, row, column and dataset counts. See
+        :func:`cbr_data_access.aggregate.aggregate_to_parquet`.
+        """
+        from .aggregate import aggregate_to_parquet as _aggregate_to_parquet
+
+        return _aggregate_to_parquet(
+            self,
+            path,
+            cohort,
+            gender_male=gender_male,
+            gender_female=gender_female,
+            source_field=source_field,
+            max_workers=max_workers,
+            dataset_column=dataset_column,
+            sort=sort,
+            compression=compression,
             progress=progress,
         )
 

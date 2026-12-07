@@ -3,14 +3,17 @@ from __future__ import annotations
 import polars as pl
 import pytest
 
+import cbr_data_access.aggregate as aggregate_module
 from cbr_data_access.aggregate import (
-    _coerce_wide_numerics,
     _COHORT_MAPPINGS_SQL,
+    StackedParquet,
+    _coerce_wide_numerics,
     _fetch_cohort_names,
     _finalize_dataset_frames,
     _long_sql_for,
     _pivot_one_dataset,
     _resolve_cohort_id,
+    write_stacked_parquet,
 )
 
 _COHORT_NAMES = {101: "SANSCOG", 102: "TLSA"}
@@ -152,3 +155,115 @@ def test_pivot_one_dataset_dedupes_and_keeps_string_identity_columns() -> None:
         ("SANSCOG", "B", "V1", 65, "30", None),
         ("TLSA", "A", "V1", 80, "19", None),
     ]
+
+
+def _stacked_reference(datasets: dict[str, pl.DataFrame]) -> pl.DataFrame:
+    """The in-memory way: concat everything, reorder columns, sort."""
+    stacked = pl.concat(
+        [f.with_columns(pl.lit(n).alias("dataset")) for n, f in sorted(datasets.items())],
+        how="diagonal_relaxed",
+    )
+    lead = ["dataset"] + [c for c in ("Cohort", "Barcode", "Visit") if c in stacked.columns]
+    ordered = stacked.select(lead + sorted(c for c in stacked.columns if c not in lead))
+    return ordered.sort(["dataset", "Cohort", "Barcode", "Visit"], maintain_order=True)
+
+
+def _two_datasets() -> dict[str, pl.DataFrame]:
+    return {
+        "Spirometry": pl.DataFrame(
+            {
+                "Cohort": ["TLSA", "SANSCOG", "SANSCOG"],
+                "Barcode": ["B", "C", "A"],
+                "Visit": ["V1", "V1", "V2"],
+                "fev1": [2.5, None, 3.1],
+                "shared": ["x", "y", None],
+            }
+        ),
+        "Audiometry": pl.DataFrame(
+            {
+                "Cohort": ["SANSCOG", "SANSCOG"],
+                "Barcode": ["B", "A"],
+                "Visit": ["V1", "V1"],
+                "left_ear": ["10", "20"],
+                "shared": [1.0, 2.0],  # a String elsewhere: relaxed to String
+            }
+        ),
+    }
+
+
+def test_write_stacked_parquet_matches_the_in_memory_stack(tmp_path) -> None:
+    datasets = _two_datasets()
+    out = tmp_path / "result.parquet"
+
+    summary = write_stacked_parquet(datasets, out)
+
+    written = pl.read_parquet(out)
+    expected = _stacked_reference(datasets)
+    assert written.columns == [
+        "dataset",
+        "Cohort",
+        "Barcode",
+        "Visit",
+        "fev1",
+        "left_ear",
+        "shared",
+    ]
+    assert written.schema == expected.schema
+    assert written.rows() == expected.rows()
+    assert written["dataset"].to_list()[:2] == ["Audiometry", "Audiometry"]
+    assert summary == StackedParquet(path=str(out), rows=5, columns=7, datasets=2)
+    assert set(datasets) == {"Spirometry", "Audiometry"}  # input left alone
+    assert [p.name for p in tmp_path.iterdir()] == ["result.parquet"]  # parts removed
+
+
+def test_write_stacked_parquet_unsorted_keeps_dataset_then_input_order(tmp_path) -> None:
+    out = tmp_path / "result.parquet"
+
+    write_stacked_parquet(_two_datasets(), out, sort=False)
+
+    assert pl.read_parquet(out).select("dataset", "Barcode").rows() == [
+        ("Audiometry", "B"),
+        ("Audiometry", "A"),
+        ("Spirometry", "B"),
+        ("Spirometry", "C"),
+        ("Spirometry", "A"),
+    ]
+
+
+def test_write_stacked_parquet_rejects_a_clashing_dataset_column(tmp_path) -> None:
+    datasets = {"Spirometry": pl.DataFrame({"Barcode": ["A"], "dataset": ["oops"]})}
+
+    with pytest.raises(ValueError, match="already has a 'dataset' column"):
+        write_stacked_parquet(datasets, tmp_path / "result.parquet")
+    assert list(tmp_path.iterdir()) == []
+
+    with pytest.raises(ValueError, match="No datasets"):
+        write_stacked_parquet({}, tmp_path / "result.parquet")
+
+
+def test_aggregate_to_parquet_writes_what_aggregate_returns(tmp_path, monkeypatch) -> None:
+    datasets = _two_datasets()
+    calls = []
+
+    def fake_aggregate(client, cohort, **kwargs):
+        calls.append((client, cohort, kwargs["source_field"]))
+        return datasets
+
+    monkeypatch.setattr(aggregate_module, "aggregate", fake_aggregate)
+    messages: list[str] = []
+    out = tmp_path / "result.parquet"
+
+    summary = aggregate_module.aggregate_to_parquet(
+        "client",
+        out,
+        101,
+        source_field="source_field_description",
+        compression="snappy",
+        progress=messages.append,
+    )
+
+    assert calls == [("client", 101, "source_field_description")]
+    assert summary.rows == 5 and summary.columns == 7
+    assert pl.read_parquet(out).rows() == _stacked_reference(_two_datasets()).rows()
+    assert datasets == {}  # each frame was released once written
+    assert any(m.startswith("aggregate parquet write done") for m in messages)
