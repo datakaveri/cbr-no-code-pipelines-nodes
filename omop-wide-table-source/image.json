@@ -1,7 +1,7 @@
 {
   "name": "OMOP Wide Table Source Image",
   "description": "Export a wide-format view of your granted OMOP cohort data",
-  "githubUrl": "https://github.com/pradeep800/pipelines-nodes",
+  "githubUrl": "https://github.com/datakaveri/cbr-no-code-pipelines-nodes",
   "githubRef": "main",
   "dockerfilePath": "Dockerfile",
   "dockerContext": "omop-wide-table-source"
