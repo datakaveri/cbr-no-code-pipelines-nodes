@@ -52,10 +52,30 @@
           "label": "TLSA"
         }
       ]
+    },
+    "column_type": {
+      "type": "select",
+      "label": "Column Type",
+      "description": "What the field columns are named after: the field's description (e.g. 'MMSE total score') or its raw source field name (e.g. 'mmse_total'). A field missing the chosen label falls back to the other.",
+      "required": false,
+      "unique": false,
+      "placeholder": "Field description",
+      "default": "source_field_description",
+      "order": 3,
+      "options": [
+        {
+          "value": "source_field_description",
+          "label": "Field description"
+        },
+        {
+          "value": "source_field_name",
+          "label": "Field name"
+        }
+      ]
     }
   },
   "hasOutput": true,
-  "outputDescription": "Wide-format table as Parquet: a 'dataset' column, the identity columns (Cohort, Barcode, Subject_ID, Gender, Age_at_Visit, Visit, Assessment_Date), then one column per source field",
+  "outputDescription": "Wide-format table as Parquet: a 'dataset' column, the identity columns (Cohort, Barcode, Subject_ID, Gender, Age_at_Visit, Visit, Assessment_Date), then one column per source field, named by its description or source field name (Column Type)",
   "outputFiles": [
     {
       "name": "result",

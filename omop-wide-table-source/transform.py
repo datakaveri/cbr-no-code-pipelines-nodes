@@ -56,12 +56,18 @@ from cbr_data_access.aggregate import aggregate_to_parquet
 from cbr_data_access.exceptions import AuthenticationError, DataAccessError
 
 # Bump this on every code change so a run's logs prove which build is live.
-NODE_VERSION = "2026-12-08.1-stacked-parquet-sdk"
+NODE_VERSION = "2026-12-08.2-column-type"
 
 # The "All granted cohorts" row in the node.json select. A select option can't
 # carry an empty value, so "every cohort" travels as this sentinel rather than
 # as a blank.
 ALL_COHORTS = "__all__"
+
+# The "Column Type" select: which local_concept column names the wide field
+# columns. Description is the default, so a node saved before the option
+# existed keeps exporting the labels it always did.
+COLUMN_TYPES = ("source_field_description", "source_field_name")
+DEFAULT_COLUMN_TYPE = "source_field_description"
 
 
 def log(msg):
@@ -105,6 +111,22 @@ def parse_cohort(raw):
     return str(raw).strip()
 
 
+def parse_column_type(raw):
+    """Blank means the default; anything else must be one of COLUMN_TYPES.
+
+    Checked here rather than left to the SDK so a bad value fails before
+    authentication and the pull, with a message naming the config field.
+    """
+    value = str(raw).strip() if raw is not None else ""
+    if not value:
+        return DEFAULT_COLUMN_TYPE
+    if value not in COLUMN_TYPES:
+        raise ValueError(
+            f"Column Type must be one of {', '.join(COLUMN_TYPES)}; got {value!r}"
+        )
+    return value
+
+
 def build_authenticated_client(**sdk_kwargs):
     """Build a DataAccessClient from the API key Argo injects into the pod,
     instead of credentials stored in the pipeline config.
@@ -142,11 +164,12 @@ def main():
     output = ctx["output"]
 
     cohort = parse_cohort(config.get("cohort"))
+    column_type = parse_column_type(config.get("column_type"))
     request_id = parse_request_id(config.get("access_request"))
     out_files = output["files"]
 
     log(f"Node: {node['name']} | Cohort: {cohort or 'all granted'} | "
-        f"Request: {request_id or 'auto'}")
+        f"Request: {request_id or 'auto'} | Column type: {column_type}")
 
     # Optional endpoint override (pass as a pod env var if needed)
     sdk_kwargs = {}
@@ -200,13 +223,14 @@ def main():
                 # Column order (dataset, identity columns, fields A-Z) and row
                 # order (dataset, Cohort, Barcode, Visit) are the SDK's.
                 t0 = time.monotonic()
-                # source_field picks the wide-column labels; the SDK default is
-                # the raw source_field_name, this export wants descriptions.
+                # source_field picks the wide-column labels (the Column Type
+                # select); the SDK falls back to the other label when the
+                # chosen one is empty for a field.
                 result = aggregate_to_parquet(
                     client,
                     local_path,
                     cohort,
-                    source_field="source_field_description",
+                    source_field=column_type,
                     dataset_column=DATASET_COLUMN,
                     compression=compression or "uncompressed",
                     progress=log,
@@ -270,6 +294,7 @@ def main():
             "nodeName": node["name"],
             "datasets": datasets,
             "cohort": cohort,
+            "columnType": column_type,
             "rows": result.rows,
             "columns": result.columns,
             "outputs": [
